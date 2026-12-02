@@ -1,6 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+useCallback,
+useEffect,
+useMemo,
+useState,
+type FormEvent,
+} from "react";
 import Link from "next/link";
 import {
 Users,
@@ -23,6 +29,10 @@ ShieldCheck,
 UserCheck,
 UserX,
 RefreshCw,
+Pencil,
+Trash2,
+Save,
+AlertTriangle,
 } from "lucide-react";
 
 import { supabase } from "@/app/lib/supabase";
@@ -84,6 +94,9 @@ phone: "",
 notes: "",
 };
 
+const normalize = (value: string | null | undefined) =>
+(value || "").trim().toLowerCase().replace(/\s+/g, " ");
+
 export default function FamilyMembersPage() {
 const [loading, setLoading] = useState(true);
 const [saving, setSaving] = useState(false);
@@ -98,6 +111,17 @@ const [pendingRequests, setPendingRequests] = useState<PendingRequest[]>([]);
 const [processingRequestId, setProcessingRequestId] =
 useState<number | null>(null);
 
+const [editingRelative, setEditingRelative] =
+useState<FamilyRelative | null>(null);
+
+const [editForm, setEditForm] = useState<FormData>(initialForm);
+const [editSaving, setEditSaving] = useState(false);
+
+const [relativeToDelete, setRelativeToDelete] =
+useState<FamilyRelative | null>(null);
+
+const [deletingRelative, setDeletingRelative] = useState(false);
+
 const [search, setSearch] = useState("");
 const [relationshipFilter, setRelationshipFilter] = useState("All");
 
@@ -108,17 +132,27 @@ const [showInviteDialog, setShowInviteDialog] = useState(false);
 const [inviteName, setInviteName] = useState("");
 const [inviteRelationship, setInviteRelationship] = useState("");
 const [inviteEmail, setInviteEmail] = useState("");
-
 const [inviting, setInviting] = useState(false);
 const [inviteLink, setInviteLink] = useState("");
 const [inviteMessage, setInviteMessage] = useState("");
+const [inviteMessageIsError, setInviteMessageIsError] = useState(false);
 const [inviteExpiry, setInviteExpiry] = useState("");
 const [copied, setCopied] = useState(false);
 
 const [pageMessage, setPageMessage] = useState("");
 const [pageMessageIsError, setPageMessageIsError] = useState(false);
 
-const canInvite = userRole === "owner" || userRole === "admin";
+const canManageRelatives =
+userRole === "owner" || userRole === "admin";
+
+const canInvite = canManageRelatives;
+
+const setPageNotice = (message: string, isError = false) => {
+setPageMessage(message);
+setPageMessageIsError(isError);
+};
+
+// LOAD FAMILY AND DIRECTORY
 
 const loadFamilyData = useCallback(async () => {
 setLoading(true);
@@ -156,7 +190,10 @@ let membershipQuery = supabase
 .eq("status", "active")
 .eq("is_active", true);
 
-if (requestedFamilyId) {
+if (
+requestedFamilyId &&
+Number.isFinite(Number(requestedFamilyId))
+) {
 membershipQuery = membershipQuery.eq(
 "family_id",
 Number(requestedFamilyId)
@@ -175,7 +212,7 @@ setRelatives([]);
 setPendingRequests([]);
 
 throw new Error(
-"You do not have active access to this family. Please create or join a family first."
+"You do not have active access to this family."
 );
 }
 
@@ -194,29 +231,31 @@ if (familyError) throw familyError;
 
 setFamilyName(family?.name || "My Family");
 
-const { data: relativesData, error: relativesError } = await supabase
+const { data: relativesData, error: relativesError } =
+await supabase
 .from("family_relatives")
 .select(
 "id, family_id, full_name, relationship, email, phone, notes, created_at, profile_id"
 )
 .eq("family_id", currentFamilyId)
-.order("created_at", { ascending: false });
+.order("created_at", { ascending: true });
 
 if (relativesError) throw relativesError;
 
+// Display EVERY database record, including duplicates.
 setRelatives((relativesData || []) as FamilyRelative[]);
 
-if (membership.role === "owner") {
+if (membership.role === "owner" || membership.role === "admin") {
 const {
 data: { session },
 error: sessionError,
 } = await supabase.auth.getSession();
 
 if (sessionError || !session) {
-throw new Error("Your session has expired. Please log in again.");
+throw new Error("Your session has expired.");
 }
 
-const pendingResponse = await fetch(
+const response = await fetch(
 `/api/family-members/pending?familyId=${currentFamilyId}`,
 {
 headers: {
@@ -226,38 +265,27 @@ cache: "no-store",
 }
 );
 
-const contentType =
-pendingResponse.headers.get("content-type") || "";
+const result = await response.json();
 
-if (!contentType.includes("application/json")) {
+if (!response.ok || !result.success) {
 throw new Error(
-"The pending requests API returned a webpage instead of JSON. Please check app/api/family-members/pending/route.ts."
-);
-}
-
-const pendingResult = await pendingResponse.json();
-
-if (!pendingResponse.ok || !pendingResult.success) {
-throw new Error(
-pendingResult.error || "Unable to load pending requests."
+result.error || "Unable to load pending requests."
 );
 }
 
 setPendingRequests(
-Array.isArray(pendingResult.requests)
-? pendingResult.requests
-: []
+Array.isArray(result.requests) ? result.requests : []
 );
 } else {
 setPendingRequests([]);
 }
 } catch (error) {
-setPageMessage(
+setPageNotice(
 error instanceof Error
 ? error.message
-: "Unable to load family members."
+: "Unable to load family members.",
+true
 );
-setPageMessageIsError(true);
 } finally {
 setLoading(false);
 }
@@ -267,65 +295,74 @@ useEffect(() => {
 void loadFamilyData();
 }, [loadFamilyData]);
 
+// RELATIONSHIP FILTERS
+
 const relationships = useMemo(() => {
-const unique = Array.from(
+const values = Array.from(
 new Set(
 relatives
-.map((relative) => relative.relationship)
+.map((person) => person.relationship)
 .filter((value): value is string => Boolean(value))
 )
 );
 
-return ["All", ...unique];
+return ["All", ...values];
 }, [relatives]);
 
+// FILTER ALL RECORDS WITHOUT HIDING DUPLICATES
+
 const filteredRelatives = useMemo(() => {
-return relatives.filter((relative) => {
-const searchText = search.toLowerCase();
+return relatives.filter((person) => {
+const text = search.toLowerCase();
 
 const matchesSearch =
-relative.full_name.toLowerCase().includes(searchText) ||
-(relative.email || "").toLowerCase().includes(searchText) ||
-(relative.relationship || "").toLowerCase().includes(searchText);
+person.full_name.toLowerCase().includes(text) ||
+(person.email || "").toLowerCase().includes(text) ||
+(person.phone || "").toLowerCase().includes(text) ||
+(person.relationship || "").toLowerCase().includes(text);
 
-const matchesRelationship =
-relationshipFilter === "All" ||
-relative.relationship === relationshipFilter;
-
-return matchesSearch && matchesRelationship;
+return (
+matchesSearch &&
+(relationshipFilter === "All" ||
+person.relationship === relationshipFilter)
+);
 });
 }, [relatives, search, relationshipFilter]);
 
+// ADD FAMILY MEMBER
+
 async function handleAddRelative(
-event: React.FormEvent<HTMLFormElement>
+event: FormEvent<HTMLFormElement>
 ) {
 event.preventDefault();
 
 if (!familyId) {
-setPageMessage("No active family was found.");
-setPageMessageIsError(true);
-return;
+return setPageNotice("No active family was found.", true);
 }
 
 if (!form.full_name.trim() || !form.relationship.trim()) {
-setPageMessage("Please enter the person's name and relationship.");
-setPageMessageIsError(true);
-return;
+return setPageNotice(
+"Please enter the person's name and relationship.",
+true
+);
 }
 
 setSaving(true);
-setPageMessage("");
+setPageNotice("");
 
 try {
 const {
 data: { user },
+error: authError,
 } = await supabase.auth.getUser();
 
-if (!user) {
+if (authError || !user) {
 throw new Error("Please log in again.");
 }
 
-const { error } = await supabase.from("family_relatives").insert({
+const { error } = await supabase
+.from("family_relatives")
+.insert({
 family_id: familyId,
 full_name: form.full_name.trim(),
 relationship: form.relationship.trim(),
@@ -339,21 +376,167 @@ if (error) throw error;
 
 setForm(initialForm);
 setShowAddForm(false);
-setPageMessage("Family member added successfully.");
-setPageMessageIsError(false);
+
+setPageNotice("Family member added successfully.");
 
 await loadFamilyData();
 } catch (error) {
-setPageMessage(
+setPageNotice(
 error instanceof Error
 ? error.message
-: "Unable to add this family member."
+: "Unable to add this family member.",
+true
 );
-setPageMessageIsError(true);
 } finally {
 setSaving(false);
 }
 }
+
+// OPEN EDIT FORM
+
+function beginEdit(person: FamilyRelative) {
+setEditingRelative(person);
+
+setEditForm({
+full_name: person.full_name || "",
+relationship: person.relationship || "",
+email: person.email || "",
+phone: person.phone || "",
+notes: person.notes || "",
+});
+}
+
+// SAVE EDIT
+async function handleSaveEdit(
+event: FormEvent<HTMLFormElement>
+) {
+event.preventDefault();
+
+if (!familyId || !editingRelative) {
+window.alert("Family or relative information is missing.");
+return;
+}
+
+if (
+!editForm.full_name.trim() ||
+!editForm.relationship.trim()
+) {
+window.alert("Name and relationship are required.");
+return;
+}
+
+setEditSaving(true);
+setPageNotice("");
+
+try {
+const {
+data: { user },
+error: authError,
+} = await supabase.auth.getUser();
+
+if (authError || !user) {
+throw new Error("Please log in again.");
+}
+
+const { data, error } = await supabase
+.from("family_relatives")
+.update({
+full_name: editForm.full_name.trim(),
+relationship: editForm.relationship.trim(),
+email: editForm.email.trim() || null,
+phone: editForm.phone.trim() || null,
+notes: editForm.notes.trim() || null,
+})
+.eq("id", editingRelative.id)
+.eq("family_id", familyId)
+.select("id")
+.maybeSingle();
+
+if (error) throw error;
+
+if (!data) {
+throw new Error(
+"No record was updated. Check your Supabase UPDATE permissions."
+);
+}
+
+setEditingRelative(null);
+setPageNotice("Family member updated successfully.");
+
+await loadFamilyData();
+
+} catch (error) {
+console.error("Update family relative error:", error);
+
+const message =
+error instanceof Error
+? error.message
+: "Unable to update this family member.";
+
+window.alert("Edit failed: " + message);
+setPageNotice(message, true);
+
+} finally {
+setEditSaving(false);
+}
+}
+
+// DELETE FAMILY MEMBER THROUGH SECURE DATABASE FUNCTION
+
+async function handleDeleteRelative() {
+if (!familyId || !relativeToDelete) return;
+
+setDeletingRelative(true);
+setPageNotice("");
+
+try {
+if (relativeToDelete.profile_id) {
+throw new Error(
+"This person is connected to a registered account and cannot be deleted here."
+);
+}
+
+const { data, error } = await supabase.rpc(
+"delete_family_relative",
+{
+p_relative_id: relativeToDelete.id,
+p_family_id: familyId,
+}
+);
+
+if (error) {
+console.error("Delete family relative error:", error);
+throw new Error(error.message);
+}
+
+if (!data?.success) {
+throw new Error(
+data?.message || "Unable to delete this family record."
+);
+}
+
+setRelativeToDelete(null);
+
+setPageNotice(
+"Family directory record deleted successfully."
+);
+
+await loadFamilyData();
+} catch (error) {
+console.error("Delete family relative failed:", error);
+
+setPageNotice(
+error instanceof Error
+? error.message
+: "Unable to delete this family record.",
+true
+);
+} finally {
+setDeletingRelative(false);
+}
+}
+
+// OPEN INVITATION DIALOG
 
 function openInvitationDialog() {
 setInviteName("");
@@ -361,30 +544,37 @@ setInviteRelationship("");
 setInviteEmail("");
 setInviteLink("");
 setInviteMessage("");
+setInviteMessageIsError(false);
 setInviteExpiry("");
 setCopied(false);
 setShowInviteDialog(true);
 }
 
+// CREATE INVITATION
+
 async function handleCreateInvitation(
-event: React.FormEvent<HTMLFormElement>
+event: FormEvent<HTMLFormElement>
 ) {
 event.preventDefault();
 
 if (!familyId) {
 setInviteMessage("No active family was found.");
+setInviteMessageIsError(true);
 return;
 }
 
 if (!inviteName.trim() || !inviteRelationship.trim()) {
-setInviteMessage("Please enter the person's name and relationship.");
+setInviteMessage(
+"Please enter the person's name and relationship."
+);
+setInviteMessageIsError(true);
 return;
 }
 
 setInviting(true);
 setInviteMessage("");
+setInviteMessageIsError(false);
 setInviteLink("");
-setCopied(false);
 
 try {
 const {
@@ -410,17 +600,14 @@ email: inviteEmail.trim() || null,
 }),
 });
 
-const contentType = response.headers.get("content-type") || "";
+const result =
+(await response.json()) as InvitationResponse;
 
-if (!contentType.includes("application/json")) {
-throw new Error(
-"The invitation API returned a webpage instead of JSON. Check app/api/family-invitations/route.ts."
-);
-}
-
-const result = (await response.json()) as InvitationResponse;
-
-if (!response.ok || !result.success || !result.invitationLink) {
+if (
+!response.ok ||
+!result.success ||
+!result.invitationLink
+) {
 throw new Error(
 result.error || "Could not create the invitation."
 );
@@ -428,9 +615,12 @@ result.error || "Could not create the invitation."
 
 setInviteLink(result.invitationLink);
 setInviteExpiry(result.expiresAt || "");
+
 setInviteMessage(
 `Invitation for ${result.relativeName || inviteName} created successfully.`
 );
+
+setInviteMessageIsError(false);
 
 await loadFamilyData();
 } catch (error) {
@@ -439,24 +629,33 @@ error instanceof Error
 ? error.message
 : "Something went wrong. Please try again."
 );
+
+setInviteMessageIsError(true);
 } finally {
 setInviting(false);
 }
 }
+
+// COPY INVITATION LINK
 
 async function copyInvitationLink() {
 if (!inviteLink) return;
 
 try {
 await navigator.clipboard.writeText(inviteLink);
+
 setCopied(true);
 setInviteMessage("Invitation link copied successfully.");
+setInviteMessageIsError(false);
 } catch {
 setInviteMessage(
 "Copying failed. Please select the link and copy it manually."
 );
+setInviteMessageIsError(true);
 }
 }
+
+// SHARE INVITATION LINK
 
 async function shareInvitationLink() {
 if (!inviteLink) return;
@@ -472,28 +671,35 @@ url: inviteLink,
 await copyInvitationLink();
 }
 } catch (error) {
-if (error instanceof Error && error.name === "AbortError") {
+if (
+error instanceof Error &&
+error.name === "AbortError"
+) {
 return;
 }
 
 setInviteMessage("Unable to share the invitation link.");
+setInviteMessageIsError(true);
 }
 }
+
+// APPROVE OR REJECT MEMBERSHIP REQUEST
 
 async function handleMembershipDecision(
 membershipId: number,
 action: "approve" | "reject"
 ) {
-if (action === "reject") {
-const confirmed = window.confirm(
+if (
+action === "reject" &&
+!window.confirm(
 "Are you sure you want to reject this family membership request?"
-);
-
-if (!confirmed) return;
+)
+) {
+return;
 }
 
 setProcessingRequestId(membershipId);
-setPageMessage("");
+setPageNotice("");
 
 try {
 const {
@@ -505,7 +711,9 @@ if (sessionError || !session) {
 throw new Error("Your session has expired. Please log in again.");
 }
 
-const response = await fetch("/api/family-members/approve", {
+const response = await fetch(
+"/api/family-members/approve",
+{
 method: "POST",
 headers: {
 "Content-Type": "application/json",
@@ -515,44 +723,38 @@ body: JSON.stringify({
 membershipId,
 action,
 }),
-});
-
-const contentType = response.headers.get("content-type") || "";
-
-if (!contentType.includes("application/json")) {
-throw new Error(
-"The membership approval API returned an unexpected webpage."
-);
 }
+);
 
 const result = await response.json();
 
 if (!response.ok || !result.success) {
 throw new Error(
-result.error || "Unable to process this membership request."
+result.error ||
+"Unable to process this membership request."
 );
 }
 
-setPageMessage(
+setPageNotice(
 action === "approve"
 ? "Family membership approved successfully."
 : "Family membership request rejected."
 );
 
-setPageMessageIsError(false);
-
 await loadFamilyData();
 } catch (error) {
-setPageMessage(
+setPageNotice(
 error instanceof Error
 ? error.message
-: "Something went wrong while processing the request."
+: "Something went wrong while processing the request.",
+true
 );
-setPageMessageIsError(true);
 } finally {
 setProcessingRequestId(null);
 }
 }
+
+// LOADING SCREEN
 
 if (loading) {
 return (
@@ -570,6 +772,7 @@ Loading family members...
 return (
 <main className="min-h-screen bg-slate-50 p-4 md:p-8">
 <div className="mx-auto max-w-7xl">
+
 {/* PAGE HEADER */}
 
 <div className="mb-8">
@@ -590,6 +793,8 @@ Manage the people who make your family special.
 </p>
 </div>
 
+{/* PAGE MESSAGE */}
+
 {pageMessage && (
 <div
 className={`mb-6 rounded-xl border p-4 text-sm ${
@@ -602,10 +807,11 @@ pageMessageIsError
 </div>
 )}
 
-{/* SEPARATE ACTIONS */}
+{/* ADD AND INVITE */}
 
 <section className="mb-8 grid gap-6 lg:grid-cols-2">
-{/* ADD FAMILY MEMBER */}
+
+{/* ADD RELATIVE */}
 
 <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
 <div className="flex items-center gap-3">
@@ -627,7 +833,7 @@ Record someone in your family directory.
 <button
 type="button"
 onClick={() => setShowAddForm(true)}
-disabled={!familyId}
+disabled={!familyId || !canManageRelatives}
 className="mt-6 w-full rounded-xl border border-blue-200 bg-blue-50 px-5 py-3 font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50"
 >
 Add a Relative
@@ -644,10 +850,10 @@ Full Name *
 <input
 required
 value={form.full_name}
-onChange={(event) =>
+onChange={(e) =>
 setForm({
 ...form,
-full_name: event.target.value,
+full_name: e.target.value,
 })
 }
 placeholder="Enter full name"
@@ -662,10 +868,10 @@ Relationship *
 <input
 required
 value={form.relationship}
-onChange={(event) =>
+onChange={(e) =>
 setForm({
 ...form,
-relationship: event.target.value,
+relationship: e.target.value,
 })
 }
 placeholder="e.g. Mother, Uncle, Cousin"
@@ -675,15 +881,15 @@ className="w-full rounded-xl border border-slate-200 px-4 py-3 outline-none focu
 
 <div>
 <label className="mb-1 block text-sm font-medium">
-Email (optional)
+Email
 </label>
 <input
 type="email"
 value={form.email}
-onChange={(event) =>
+onChange={(e) =>
 setForm({
 ...form,
-email: event.target.value,
+email: e.target.value,
 })
 }
 placeholder="Email address"
@@ -697,10 +903,10 @@ Phone Number
 </label>
 <input
 value={form.phone}
-onChange={(event) =>
+onChange={(e) =>
 setForm({
 ...form,
-phone: event.target.value,
+phone: e.target.value,
 })
 }
 placeholder="Phone number"
@@ -715,10 +921,10 @@ Notes
 <textarea
 rows={3}
 value={form.notes}
-onChange={(event) =>
+onChange={(e) =>
 setForm({
 ...form,
-notes: event.target.value,
+notes: e.target.value,
 })
 }
 placeholder="Additional information..."
@@ -753,7 +959,7 @@ Cancel
 )}
 </div>
 
-{/* INVITE SOMEONE NEW */}
+{/* INVITE */}
 
 <div className="rounded-2xl border border-emerald-200 bg-white p-6 shadow-sm">
 <div className="flex items-center gap-3">
@@ -766,15 +972,14 @@ Cancel
 Invite Someone New
 </h2>
 <p className="text-sm text-slate-500">
-Create their family record and send them an invitation.
+Create their family record and invite them.
 </p>
 </div>
 </div>
 
 <p className="mt-5 text-sm leading-6 text-slate-600">
-Enter the person's details. They can register or log in
-through the invitation link. You do not need their email
-address to generate the link.
+Generate a link that can be shared through WhatsApp,
+SMS or another messaging app.
 </p>
 
 <button
@@ -797,12 +1002,14 @@ Only family owners and admins can generate invitations.
 
 {/* PENDING REQUESTS */}
 
-{userRole === "owner" && (
+{canManageRelatives && (
 <section className="mb-8 rounded-2xl border border-amber-200 bg-white p-6 shadow-sm">
 <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
 <div className="flex items-center gap-2">
 <ShieldCheck className="text-amber-600" size={23} />
-<h2 className="text-xl font-bold">Pending Requests</h2>
+<h2 className="text-xl font-bold">
+Pending Requests
+</h2>
 
 {pendingRequests.length > 0 && (
 <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-bold text-amber-800">
@@ -887,7 +1094,9 @@ Family membership request
 
 <p className="mt-2 text-xs text-slate-400">
 Requested{" "}
-{new Date(request.created_at).toLocaleDateString()}
+{new Date(
+request.created_at
+).toLocaleDateString()}
 </p>
 </div>
 
@@ -895,7 +1104,10 @@ Requested{" "}
 <button
 type="button"
 onClick={() =>
-handleMembershipDecision(request.id, "approve")
+void handleMembershipDecision(
+request.id,
+"approve"
+)
 }
 disabled={processingRequestId !== null}
 className="flex items-center gap-2 rounded-lg bg-green-600 px-4 py-2 text-sm font-semibold text-white hover:bg-green-700 disabled:opacity-50"
@@ -914,7 +1126,10 @@ Approve
 <button
 type="button"
 onClick={() =>
-handleMembershipDecision(request.id, "reject")
+void handleMembershipDecision(
+request.id,
+"reject"
+)
 }
 disabled={processingRequestId !== null}
 className="flex items-center gap-2 rounded-lg border border-red-200 px-4 py-2 text-sm font-semibold text-red-600 hover:bg-red-50 disabled:opacity-50"
@@ -931,7 +1146,7 @@ Reject
 </section>
 )}
 
-{/* DIRECTORY STATISTICS */}
+{/* STATISTICS */}
 
 <section className="mb-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
 <div className="rounded-2xl border border-slate-100 bg-white p-6 shadow-sm">
@@ -940,7 +1155,7 @@ Reject
 </div>
 <p className="text-3xl font-bold">{relatives.length}</p>
 <p className="mt-1 text-sm text-slate-500">
-Family relatives
+Family directory records
 </p>
 </div>
 
@@ -960,7 +1175,9 @@ Relationship categories
 <div className="mb-4 w-fit rounded-xl bg-green-50 p-3 text-green-600">
 <TreeDeciduous size={23} />
 </div>
-<p className="truncate text-xl font-bold">{familyName}</p>
+<p className="truncate text-xl font-bold">
+{familyName}
+</p>
 <p className="mt-1 text-sm text-slate-500">
 Your family workspace
 </p>
@@ -972,9 +1189,11 @@ Your family workspace
 <section className="rounded-2xl border border-slate-100 bg-white p-5 shadow-sm md:p-7">
 <div className="mb-6 flex flex-col justify-between gap-4 md:flex-row md:items-center">
 <div>
-<h2 className="text-xl font-bold">Family Directory</h2>
+<h2 className="text-xl font-bold">
+Family Directory
+</h2>
 <p className="mt-1 text-sm text-slate-500">
-View your existing family relatives.
+Search, edit and manage your family records.
 </p>
 </div>
 
@@ -993,24 +1212,28 @@ View Family Tree
 size={19}
 className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400"
 />
+
 <input
 type="text"
 value={search}
-onChange={(event) => setSearch(event.target.value)}
-placeholder="Search by name, email or relationship..."
+onChange={(e) => setSearch(e.target.value)}
+placeholder="Search by name, email, phone or relationship..."
 className="w-full rounded-xl border border-slate-200 py-3 pl-11 pr-4 text-sm outline-none focus:border-blue-500"
 />
 </div>
 
 <select
 value={relationshipFilter}
-onChange={(event) =>
-setRelationshipFilter(event.target.value)
+onChange={(e) =>
+setRelationshipFilter(e.target.value)
 }
 className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm"
 >
 {relationships.map((relationship) => (
-<option key={relationship} value={relationship}>
+<option
+key={relationship}
+value={relationship}
+>
 {relationship === "All"
 ? "All Relationships"
 : relationship}
@@ -1025,20 +1248,22 @@ className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm"
 size={42}
 className="mx-auto mb-4 text-slate-300"
 />
+
 <h3 className="text-lg font-semibold">
 {relatives.length === 0
 ? "Your family directory is waiting"
 : "No matching family members"}
 </h3>
+
 <p className="mt-2 text-sm text-slate-500">
 Add relatives or change your search.
 </p>
 </div>
 ) : (
 <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-{filteredRelatives.map((relative) => (
+{filteredRelatives.map((person) => (
 <article
-key={relative.id}
+key={person.id}
 className="rounded-2xl border border-slate-100 p-5 transition hover:border-blue-200 hover:shadow-md"
 >
 <div className="mb-4 flex items-center gap-3">
@@ -1048,44 +1273,78 @@ className="rounded-2xl border border-slate-100 p-5 transition hover:border-blue-
 
 <div className="min-w-0">
 <h3 className="truncate font-bold">
-{relative.full_name}
+{person.full_name}
 </h3>
 <p className="text-sm text-blue-600">
-{relative.relationship || "Family relative"}
+{person.relationship || "Family relative"}
 </p>
 </div>
 </div>
 
-{relative.email && (
+{person.email && (
 <div className="mb-2 flex items-center gap-2 text-sm text-slate-500">
 <Mail size={15} />
-<span className="truncate">{relative.email}</span>
+<span className="truncate">
+{person.email}
+</span>
 </div>
 )}
 
-{relative.phone && (
+{person.phone && (
 <div className="mb-2 flex items-center gap-2 text-sm text-slate-500">
 <Phone size={15} />
-<span>{relative.phone}</span>
+<span>{person.phone}</span>
 </div>
 )}
 
-{relative.notes && (
+{person.notes && (
 <p className="mt-3 border-t border-slate-100 pt-3 text-sm text-slate-500">
-{relative.notes}
+{person.notes}
 </p>
 )}
 
 <div className="mt-4 flex items-center gap-2 border-t border-slate-100 pt-3 text-xs text-slate-400">
 <CalendarDays size={14} />
 Added{" "}
-{new Date(relative.created_at).toLocaleDateString()}
+{new Date(
+person.created_at
+).toLocaleDateString()}
 </div>
 
-{relative.profile_id && (
+{person.profile_id && (
 <div className="mt-3 flex items-center gap-2 text-sm font-medium text-green-700">
 <Check size={16} />
 Connected account
+</div>
+)}
+
+{canManageRelatives && (
+<div className="mt-4 flex gap-2 border-t border-slate-100 pt-3">
+<button
+type="button"
+onClick={() => beginEdit(person)}
+className="flex flex-1 items-center justify-center gap-2 rounded-lg border border-blue-200 px-3 py-2 text-sm font-semibold text-blue-700 hover:bg-blue-50"
+>
+<Pencil size={15} />
+Edit
+</button>
+
+<button
+type="button"
+onClick={() =>
+setRelativeToDelete(person)
+}
+disabled={Boolean(person.profile_id)}
+title={
+person.profile_id
+? "Connected accounts cannot be deleted here"
+: "Delete record"
+}
+className="flex flex-1 items-center justify-center gap-2 rounded-lg border border-red-200 px-3 py-2 text-sm font-semibold text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-40"
+>
+<Trash2 size={15} />
+Delete
+</button>
 </div>
 )}
 </article>
@@ -1095,7 +1354,7 @@ Connected account
 </section>
 </div>
 
-{/* INVITATION MODAL */}
+{/* INVITATION DIALOG */}
 
 {showInviteDialog && (
 <div className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto bg-black/50 p-4">
@@ -1111,7 +1370,7 @@ Invite Someone New
 </h2>
 
 <p className="mt-2 text-sm text-slate-500">
-Create a new family-tree record and invite them to{" "}
+Create a family-tree record and invite them to{" "}
 {familyName}.
 </p>
 </div>
@@ -1135,8 +1394,8 @@ Full Name *
 <input
 required
 value={inviteName}
-onChange={(event) =>
-setInviteName(event.target.value)
+onChange={(e) =>
+setInviteName(e.target.value)
 }
 placeholder="Enter their full name"
 className="w-full rounded-xl border border-slate-200 px-4 py-3 outline-none focus:border-emerald-600"
@@ -1150,8 +1409,8 @@ Relationship to your family *
 <input
 required
 value={inviteRelationship}
-onChange={(event) =>
-setInviteRelationship(event.target.value)
+onChange={(e) =>
+setInviteRelationship(e.target.value)
 }
 placeholder="e.g. Cousin, Aunt, Uncle"
 className="w-full rounded-xl border border-slate-200 px-4 py-3 outline-none focus:border-emerald-600"
@@ -1165,8 +1424,8 @@ Email address (optional)
 <input
 type="email"
 value={inviteEmail}
-onChange={(event) =>
-setInviteEmail(event.target.value)
+onChange={(e) =>
+setInviteEmail(e.target.value)
 }
 placeholder="Leave empty if they don't have email"
 className="w-full rounded-xl border border-slate-200 px-4 py-3 outline-none focus:border-emerald-600"
@@ -1180,7 +1439,13 @@ SMS or any messaging application.
 </p>
 
 {inviteMessage && (
-<div className="mb-4 rounded-xl bg-red-50 p-3 text-sm text-red-700">
+<div
+className={`mb-4 rounded-xl p-3 text-sm ${
+inviteMessageIsError
+? "bg-red-50 text-red-700"
+: "bg-green-50 text-green-700"
+}`}
+>
 {inviteMessage}
 </div>
 )}
@@ -1191,7 +1456,10 @@ disabled={inviting}
 className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#17352b] py-3 font-semibold text-white hover:bg-[#21483b] disabled:opacity-60"
 >
 {inviting && (
-<Loader2 size={18} className="animate-spin" />
+<Loader2
+size={18}
+className="animate-spin"
+/>
 )}
 {inviting
 ? "Creating Invitation..."
@@ -1205,7 +1473,6 @@ className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#17352b]
 <Check size={19} />
 Invitation link created!
 </div>
-
 <p className="mt-1 text-sm text-green-700">
 {inviteMessage}
 </p>
@@ -1223,23 +1490,29 @@ className="shrink-0 text-slate-400"
 <input
 readOnly
 value={inviteLink}
-onFocus={(event) => event.target.select()}
+onFocus={(e) => e.target.select()}
 className="min-w-0 flex-1 bg-transparent text-sm outline-none"
 />
 </div>
 
 <button
 type="button"
-onClick={copyInvitationLink}
+onClick={() => void copyInvitationLink()}
 className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-800 py-3 font-semibold text-white"
 >
-{copied ? <Check size={19} /> : <Copy size={19} />}
-{copied ? "Link Copied!" : "Copy Invitation Link"}
+{copied ? (
+<Check size={19} />
+) : (
+<Copy size={19} />
+)}
+{copied
+? "Link Copied!"
+: "Copy Invitation Link"}
 </button>
 
 <button
 type="button"
-onClick={shareInvitationLink}
+onClick={() => void shareInvitationLink()}
 className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-white py-3 font-semibold text-emerald-800 hover:bg-emerald-50"
 >
 <Share2 size={19} />
@@ -1248,7 +1521,8 @@ Share Invitation
 
 {inviteExpiry && (
 <p className="mt-4 text-center text-xs text-slate-400">
-Expires: {new Date(inviteExpiry).toLocaleString()}
+Expires:{" "}
+{new Date(inviteExpiry).toLocaleString()}
 </p>
 )}
 
@@ -1261,6 +1535,198 @@ Done
 </button>
 </div>
 )}
+</div>
+</div>
+)}
+
+{/* EDIT DIALOG */}
+
+{editingRelative && (
+<div className="fixed inset-0 z-[70] flex items-center justify-center overflow-y-auto bg-black/50 p-4">
+<div className="my-auto w-full max-w-lg rounded-2xl bg-white p-6 shadow-2xl">
+<div className="mb-5 flex items-center justify-between">
+<div>
+<h2 className="text-xl font-bold">
+Edit Family Member
+</h2>
+<p className="mt-1 text-sm text-slate-500">
+Update this directory record.
+</p>
+</div>
+
+<button
+type="button"
+onClick={() => setEditingRelative(null)}
+className="rounded-lg p-2 hover:bg-slate-100"
+>
+<X size={20} />
+</button>
+</div>
+
+<form
+onSubmit={handleSaveEdit}
+className="space-y-4"
+>
+<div>
+<label className="mb-1 block text-sm font-medium">
+Full Name *
+</label>
+<input
+required
+value={editForm.full_name}
+onChange={(e) =>
+setEditForm({
+...editForm,
+full_name: e.target.value,
+})
+}
+className="w-full rounded-xl border border-slate-200 px-4 py-3"
+/>
+</div>
+
+<div>
+<label className="mb-1 block text-sm font-medium">
+Relationship *
+</label>
+<input
+required
+value={editForm.relationship}
+onChange={(e) =>
+setEditForm({
+...editForm,
+relationship: e.target.value,
+})
+}
+className="w-full rounded-xl border border-slate-200 px-4 py-3"
+/>
+</div>
+
+<div>
+<label className="mb-1 block text-sm font-medium">
+Email
+</label>
+<input
+type="email"
+value={editForm.email}
+onChange={(e) =>
+setEditForm({
+...editForm,
+email: e.target.value,
+})
+}
+className="w-full rounded-xl border border-slate-200 px-4 py-3"
+/>
+</div>
+
+<div>
+<label className="mb-1 block text-sm font-medium">
+Phone
+</label>
+<input
+value={editForm.phone}
+onChange={(e) =>
+setEditForm({
+...editForm,
+phone: e.target.value,
+})
+}
+className="w-full rounded-xl border border-slate-200 px-4 py-3"
+/>
+</div>
+
+<div>
+<label className="mb-1 block text-sm font-medium">
+Notes
+</label>
+<textarea
+rows={3}
+value={editForm.notes}
+onChange={(e) =>
+setEditForm({
+...editForm,
+notes: e.target.value,
+})
+}
+className="w-full rounded-xl border border-slate-200 px-4 py-3"
+/>
+</div>
+
+<div className="flex gap-3">
+<button
+type="submit"
+disabled={editSaving}
+className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-blue-600 py-3 font-semibold text-white disabled:opacity-50"
+>
+{editSaving ? (
+<Loader2
+size={18}
+className="animate-spin"
+/>
+) : (
+<Save size={18} />
+)}
+{editSaving ? "Saving..." : "Save Changes"}
+</button>
+
+<button
+type="button"
+onClick={() => setEditingRelative(null)}
+className="rounded-xl border border-slate-200 px-4 py-3"
+>
+Cancel
+</button>
+</div>
+</form>
+</div>
+</div>
+)}
+
+{/* DELETE CONFIRMATION */}
+
+{relativeToDelete && (
+<div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/50 p-4">
+<div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
+<div className="mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-red-50 text-red-600">
+<Trash2 size={22} />
+</div>
+
+<h2 className="text-xl font-bold">
+Delete family record?
+</h2>
+
+<p className="mt-2 text-sm leading-6 text-slate-600">
+This will permanently delete{" "}
+<strong>{relativeToDelete.full_name}</strong> from
+this family directory. This action cannot be undone.
+</p>
+
+<div className="mt-6 flex gap-3">
+<button
+type="button"
+disabled={deletingRelative}
+onClick={() => void handleDeleteRelative()}
+className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-red-600 py-3 font-semibold text-white disabled:opacity-50"
+>
+{deletingRelative && (
+<Loader2
+size={17}
+className="animate-spin"
+/>
+)}
+{deletingRelative
+? "Deleting..."
+: "Yes, delete"}
+</button>
+
+<button
+type="button"
+disabled={deletingRelative}
+onClick={() => setRelativeToDelete(null)}
+className="rounded-xl border border-slate-200 px-4 py-3"
+>
+Cancel
+</button>
+</div>
 </div>
 </div>
 )}
